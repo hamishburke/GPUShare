@@ -247,6 +247,17 @@ async def delete_payment_method(
 webhook_router = APIRouter(tags=["webhooks"])
 
 
+async def _ledger_entry_exists(db: AsyncSession, entry_type: str, stripe_id: str | None) -> bool:
+    if not stripe_id:
+        return False
+    result = await db.execute(
+        select(CreditLedger.id)
+        .where(CreditLedger.type == entry_type, CreditLedger.stripe_id == stripe_id)
+        .limit(1)
+    )
+    return result.first() is not None
+
+
 @webhook_router.post("/v1/webhooks/stripe", status_code=status.HTTP_200_OK)
 async def stripe_webhook(
     request: Request,
@@ -270,14 +281,22 @@ async def stripe_webhook(
     event_type = event["type"]
     data_object = event["data"]["object"]
 
-    if event_type == "checkout.session.completed":
+    if event_type in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
         metadata = data_object.get("metadata", {})
         if metadata.get("type") != "topup":
+            return {"status": "ignored"}
+        # A completed session can still be unpaid (delayed payment methods);
+        # those are credited by async_payment_succeeded instead.
+        if data_object.get("payment_status") != "paid":
             return {"status": "ignored"}
         user_id = metadata.get("user_id")
         amount_total = data_object.get("amount_total", 0)
         amount_nzd = Decimal(str(amount_total)) / 100
+        stripe_id = data_object.get("payment_intent") or data_object.get("id")
         if user_id and amount_nzd > 0:
+            # Stripe can deliver the same event more than once: credit once.
+            if await _ledger_entry_exists(db, "topup", stripe_id):
+                return {"status": "duplicate"}
             from uuid import UUID
             await write_ledger_entry(
                 db,
@@ -285,7 +304,7 @@ async def stripe_webhook(
                 amount=amount_nzd,
                 entry_type="topup",
                 description=f"Stripe top-up NZ${amount_nzd:.2f}",
-                stripe_id=data_object.get("payment_intent"),
+                stripe_id=stripe_id,
             )
 
     elif event_type == "invoice.paid":
@@ -296,7 +315,9 @@ async def stripe_webhook(
             invoice.status = "paid"
             invoice.paid_at = datetime.utcnow()
             amount_paid = Decimal(str(data_object.get("amount_paid", 0))) / 100
-            if amount_paid > 0:
+            if amount_paid > 0 and not await _ledger_entry_exists(
+                db, "invoice_payment", stripe_invoice_id
+            ):
                 await write_ledger_entry(
                     db,
                     user_id=invoice.user_id,
