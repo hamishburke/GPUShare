@@ -6,8 +6,12 @@ Accepts X-User-Id header (trusted from middleware).
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
 import json
+import socket
 import uuid
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy import select
@@ -34,6 +38,72 @@ from app.schemas.mcp import (
 )
 
 router = APIRouter(prefix="/internal/mcp", tags=["internal-mcp"])
+
+
+# ---------------------------------------------------------------------------
+# Access rules
+# ---------------------------------------------------------------------------
+#
+# A stdio server runs a command on this host, so only admins may create,
+# change or start one. An SSE server makes this host fetch a URL, so for
+# non-admins the URL must be http(s) and resolve only to public addresses.
+
+
+async def _load_user(db: AsyncSession, x_user_id: str) -> User:
+    result = await db.execute(select(User).where(User.id == uuid.UUID(x_user_id)))
+    user = result.scalar_one_or_none()
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user
+
+
+def _is_admin(user: User) -> bool:
+    return user.role == "admin"
+
+
+def _is_public_address(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+async def _check_sse_url(url: str | None) -> None:
+    if not url:
+        raise HTTPException(status_code=400, detail="SSE transport requires a url")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="SSE url must be http(s) with a host")
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+        )
+    except (socket.gaierror, UnicodeError):
+        raise HTTPException(status_code=400, detail="SSE url host does not resolve")
+    addresses = {info[4][0] for info in infos}
+    if not addresses or not all(_is_public_address(a) for a in addresses):
+        raise HTTPException(
+            status_code=403,
+            detail="Only admins can add MCP servers on private or local addresses",
+        )
+
+
+async def _ensure_allowed(user: User, transport: str | None, url: str | None) -> None:
+    if _is_admin(user):
+        return
+    if transport == "sse":
+        await _check_sse_url(url)
+        return
+    # stdio, or anything unrecognised, runs on the host: admins only.
+    raise HTTPException(status_code=403, detail="Only admins can use stdio MCP servers")
+
+
+async def _is_allowed(user: User, server: McpServer) -> bool:
+    try:
+        await _ensure_allowed(user, server.transport, server.url)
+    except HTTPException:
+        return False
+    return True
 
 
 def _server_to_config(server: McpServer) -> McpServerConfig:
@@ -81,11 +151,12 @@ async def list_servers(
         select(McpServer).where(McpServer.user_id == user_id)
     )
     servers = result.scalars().all()
+    user = await _load_user(db, x_user_id)
     responses = []
     for s in servers:
         resp = _server_to_response(s, x_user_id)
         # If connected, get tool count
-        if resp["status"] == "connected":
+        if resp["status"] == "connected" and await _is_allowed(user, s):
             try:
                 tools = await list_tools(x_user_id, _server_to_config(s))
                 resp["tool_count"] = len(tools)
@@ -103,10 +174,9 @@ async def create_server(
 ) -> McpServerResponse:
     user_id = uuid.UUID(x_user_id)
 
-    # Verify user exists
-    result = await db.execute(select(User).where(User.id == user_id))
-    if result.scalar_one_or_none() is None:
-        raise HTTPException(status_code=404, detail="User not found")
+    # Verify user exists and may add this kind of server
+    user = await _load_user(db, x_user_id)
+    await _ensure_allowed(user, body.transport, body.url)
 
     server = McpServer(
         user_id=user_id,
@@ -140,6 +210,13 @@ async def update_server(
     server = result.scalar_one_or_none()
     if server is None:
         raise HTTPException(status_code=404, detail="MCP server not found")
+
+    user = await _load_user(db, x_user_id)
+    await _ensure_allowed(
+        user,
+        body.transport if body.transport is not None else server.transport,
+        body.url if body.url is not None else server.url,
+    )
 
     if body.name is not None:
         server.name = body.name
@@ -202,9 +279,12 @@ async def get_all_tools(
         )
     )
     servers = result.scalars().all()
+    user = await _load_user(db, x_user_id)
 
     all_tools: list[McpToolInfo] = []
     for server in servers:
+        if not await _is_allowed(user, server):
+            continue
         config = _server_to_config(server)
         try:
             tools = await list_tools(x_user_id, config)
@@ -242,6 +322,9 @@ async def call_mcp_tool(
     if server is None:
         raise HTTPException(status_code=404, detail="MCP server not found")
 
+    user = await _load_user(db, x_user_id)
+    await _ensure_allowed(user, server.transport, server.url)
+
     config = _server_to_config(server)
     tool_result = await call_tool(x_user_id, config, body.tool_name, body.arguments)
 
@@ -264,6 +347,9 @@ async def connect_mcp_server(
     server = result.scalar_one_or_none()
     if server is None:
         raise HTTPException(status_code=404, detail="MCP server not found")
+
+    user = await _load_user(db, x_user_id)
+    await _ensure_allowed(user, server.transport, server.url)
 
     config = _server_to_config(server)
     resp = _server_to_response(server, x_user_id)
