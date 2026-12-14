@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useWebHaptics } from "../lib/haptics";
-import { auth as authApi } from "../lib/api";
+import { auth as authApi, getHealth, OFFLINE_MESSAGE } from "../lib/api";
 import { setToken } from "../lib/auth";
 import { router } from "../router";
 import { branding } from "../theme.config";
@@ -20,6 +20,17 @@ export function LoginPage() {
   const [forgotPassword, setForgotPassword] = useState(false);
   const [resetEmailSent, setResetEmailSent] = useState(false);
   const [resetLoading, setResetLoading] = useState(false);
+  const [offline, setOffline] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    getHealth().catch(() => {
+      if (active) setOffline(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleGuestLogin() {
     setError("");
@@ -106,6 +117,15 @@ export function LoginPage() {
           <h2 className="text-lg font-semibold text-[#2D2B28]">
             {forgotPassword ? "Reset Password" : isSignup ? "Create Account" : "Sign In"}
           </h2>
+
+          {offline && !error && (
+            <div
+              role="status"
+              className="bg-[#FFF8E1] border border-[#FFE0A3] text-[#7A4F01] text-sm rounded-lg p-3"
+            >
+              {OFFLINE_MESSAGE}
+            </div>
+          )}
 
           {error && (
             <div className="bg-[#FFEBEE] border border-[#FFCDD2] text-[#C62828] text-sm rounded-lg p-3">

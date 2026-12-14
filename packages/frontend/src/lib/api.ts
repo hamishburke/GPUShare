@@ -89,6 +89,40 @@ class ApiError extends Error {
   }
 }
 
+export const OFFLINE_MESSAGE =
+  "The GPU server is offline at the moment. Please try again later.";
+
+// Sent by the proxy or the Cloudflare tunnel, not by the API, when the GPU
+// machine can't be reached. The body is an HTML page, so never show it.
+function isOfflineStatus(status: number): boolean {
+  return (status >= 502 && status <= 504) || (status >= 520 && status <= 530);
+}
+
+async function toApiError(res: Response): Promise<ApiError> {
+  if (isOfflineStatus(res.status)) {
+    return new ApiError(res.status, OFFLINE_MESSAGE);
+  }
+
+  const text = await res.text();
+  let message = text;
+  try {
+    const { detail } = JSON.parse(text);
+    if (Array.isArray(detail)) {
+      // FastAPI validation errors (422)
+      message = detail
+        .map((err: any) => `${err.loc.join(".")}: ${err.msg}`)
+        .join(", ");
+    } else if (typeof detail === "string") {
+      message = detail;
+    } else if (typeof detail === "object") {
+      message = JSON.stringify(detail);
+    }
+  } catch {
+    // Not JSON: keep the plain text
+  }
+  return new ApiError(res.status, message);
+}
+
 async function request<T>(
   method: string,
   path: string,
@@ -108,32 +142,11 @@ async function request<T>(
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch {
-    throw new Error(
-      "Cannot connect to server. The server may be offline — please try again later.",
-    );
+    throw new Error(OFFLINE_MESSAGE);
   }
 
   if (!res.ok) {
-    const text = await res.text();
-    let message: string;
-    try {
-      const json = JSON.parse(text);
-      // Handle FastAPI validation errors (422)
-      if (Array.isArray(json.detail)) {
-        message = json.detail
-          .map((err: any) => `${err.loc.join(".")}: ${err.msg}`)
-          .join(", ");
-      } else if (typeof json.detail === "string") {
-        message = json.detail;
-      } else if (typeof json.detail === "object") {
-        message = JSON.stringify(json.detail);
-      } else {
-        message = text;
-      }
-    } catch {
-      message = text;
-    }
-    throw new ApiError(res.status, message);
+    throw await toApiError(res);
   }
 
   if (res.status === 204) return undefined as T;
@@ -157,32 +170,11 @@ async function requestFormData<T>(
       body: formData,
     });
   } catch {
-    throw new Error(
-      "Cannot connect to server. The server may be offline — please try again later.",
-    );
+    throw new Error(OFFLINE_MESSAGE);
   }
 
   if (!res.ok) {
-    const text = await res.text();
-    let message: string;
-    try {
-      const json = JSON.parse(text);
-      // Handle FastAPI validation errors (422)
-      if (Array.isArray(json.detail)) {
-        message = json.detail
-          .map((err: any) => `${err.loc.join(".")}: ${err.msg}`)
-          .join(", ");
-      } else if (typeof json.detail === "string") {
-        message = json.detail;
-      } else if (typeof json.detail === "object") {
-        message = JSON.stringify(json.detail);
-      } else {
-        message = text;
-      }
-    } catch {
-      message = text;
-    }
-    throw new ApiError(res.status, message);
+    throw await toApiError(res);
   }
 
   return res.json() as Promise<T>;
@@ -307,8 +299,7 @@ export const inference = {
     });
 
     if (!res.ok) {
-      const text = await res.text();
-      throw new ApiError(res.status, text);
+      throw await toApiError(res);
     }
 
     const reader = res.body!.getReader();
